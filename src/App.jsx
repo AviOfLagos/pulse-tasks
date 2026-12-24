@@ -7,21 +7,24 @@ import NeedsAttention from './components/NeedsAttention.jsx'
 import PermissionDialog from './components/PermissionDialog.jsx'
 import QuickSwitcher from './components/QuickSwitcher.jsx'
 import Sidebar from './components/Sidebar.jsx'
+import TaskDrawer from './components/TaskDrawer.jsx'
 import ReminderCard from './components/ReminderCard.jsx'
+import SettingsDialog from './components/SettingsDialog.jsx'
 import TaskComposer from './components/TaskComposer.jsx'
 import TaskList from './components/TaskList.jsx'
 import UndoToast from './components/UndoToast.jsx'
 import {
   CLOCK_TICK_MS,
-  DEFAULT_DUE_HOUR,
   DICTATION_MS,
+  PRIORITY_LABELS,
   REPLY_LISTEN_MS,
-  SNOOZE_MINUTES,
   UNDO_TIMEOUT,
 } from './constants.js'
 import { missingDemoTodos } from './state/demoTodos.js'
+import { fromBackup, mergeTodos, toBackup } from './utils/backup.js'
 import { useReminders } from './hooks/useReminders.js'
 import { useLocalAI } from './hooks/useLocalAI.js'
+import { useSettings } from './hooks/useSettings.js'
 import { useShortcuts } from './hooks/useShortcuts.js'
 import { useSpeechRecognition, useSpeechSynthesis } from './hooks/useSpeech.js'
 import { useTodos } from './hooks/useTodos.js'
@@ -66,7 +69,8 @@ export default function App() {
   const [now, setNow] = useState(() => new Date())
   const [announcement, setAnnouncement] = useState('')
   const [undo, setUndo] = useState(null)
-  const [remindersOn, setRemindersOn] = useState(true)
+  const { settings, update: updateSettings } = useSettings()
+  const [settingsOpen, setSettingsOpen] = useState(false)
   // Which surface the shared microphone is currently feeding.
   const [listenTarget, setListenTarget] = useState(null)
   // Who *last* used the mic. `listenTarget` clears when listening stops, but
@@ -79,6 +83,10 @@ export default function App() {
   // A tag path from the sidebar; includes everything nested under it.
   const [selectedTag, setSelectedTag] = useState(null)
   const [switcherOpen, setSwitcherOpen] = useState(false)
+  // The task whose details drawer is open, if any. Tracking the id (not the
+  // task) means the drawer always renders live store data, and closes itself
+  // if the task is deleted underneath it.
+  const [openId, setOpenId] = useState(null)
 
   const undoTimer = useRef(null)
   // What to resume once the first-use explainer is accepted.
@@ -89,7 +97,10 @@ export default function App() {
   const searchRef = useRef(null)
 
   const recognition = useSpeechRecognition()
-  const synthesis = useSpeechSynthesis()
+  const synthesis = useSpeechSynthesis({
+    voiceURI: settings.voiceURI,
+    rate: settings.speechRate,
+  })
   const permissions = useVoicePermissions()
 
   // Gentle clock: re-evaluates due times so chips and tabs stay honest.
@@ -122,12 +133,14 @@ export default function App() {
   }, [tagTree])
 
   // Declared after the vocabulary it is given, not with the other hooks.
-  const ai = useLocalAI({ knownTags })
+  const ai = useLocalAI({ knownTags, enabled: settings.aiSuggestions })
   // What the bell counts: unfinished work whose moment has passed.
   const dueCount = useMemo(
     () => todos.filter((todo) => !todo.completed && todo.dueAt && new Date(todo.dueAt) <= now).length,
     [todos, now],
   )
+
+  const openTodo = useMemo(() => todos.find((todo) => todo.id === openId) ?? null, [todos, openId])
 
   const announce = useCallback((message) => setAnnouncement(message), [])
 
@@ -145,8 +158,8 @@ export default function App() {
 
   /** A task with no spoken or typed time lands on the day you are looking at. */
   const defaultDueAt = useCallback(
-    () => (selectedDay ? toDueAt(selectedDay, DEFAULT_DUE_HOUR) : null),
-    [selectedDay],
+    () => (selectedDay ? toDueAt(selectedDay, settings.defaultDueHour) : null),
+    [selectedDay, settings.defaultDueHour],
   )
 
   const handleAdd = useCallback(
@@ -161,13 +174,14 @@ export default function App() {
         // Explicit beats the branch you are in, which beats the model, which
         // beats the keyword table. Everything the user decided outranks
         // everything that was guessed.
+        priority: input.priorityFound ? input.priority : settings.defaultPriority,
         tags: input.tags?.length
           ? input.tags
           : selectedTag
             ? [selectedTag]
             : input.aiTag
               ? [input.aiTag]
-              : input.suggestedTag
+              : settings.keywordSuggestions && input.suggestedTag
                 ? [input.suggestedTag]
                 : [],
       }
@@ -178,7 +192,14 @@ export default function App() {
           : `Added “${payload.title}”.`,
       )
     },
-    [announce, defaultDueAt, dispatch, selectedTag],
+    [
+      announce,
+      defaultDueAt,
+      dispatch,
+      selectedTag,
+      settings.defaultPriority,
+      settings.keywordSuggestions,
+    ],
   )
 
   const handleToggle = useCallback(
@@ -210,9 +231,21 @@ export default function App() {
   const handleUpdate = useCallback(
     (id, changes) => {
       dispatch({ type: 'update', payload: { id, changes } })
-      announce(`Saved “${changes.title}”.`)
+
+      // The drawer saves one field at a time, so the announcement says which
+      // field moved rather than repeating the title for a priority tweak.
+      const todo = todos.find((item) => item.id === id)
+      const title = changes.title ?? todo?.title ?? 'task'
+
+      if (changes.title !== undefined) {
+        announce(`Renamed to “${title}”.`)
+        return
+      }
+
+      const what = changeLabel(changes)
+      announce(what ? `${what} for “${title}”.` : `Saved “${title}”.`)
     },
-    [announce, dispatch],
+    [announce, dispatch, todos],
   )
 
   const handleRemove = useCallback(
@@ -232,6 +265,59 @@ export default function App() {
     dispatch({ type: 'clear-completed' })
     announce(`Cleared ${label}.`)
   }, [announce, dispatch, offerUndo, stats.done, todos])
+
+  /* ---------------------------------------------------------------- *
+   * Details drawer
+   * ---------------------------------------------------------------- */
+
+  const openDetails = useCallback((todo) => setOpenId(todo.id), [])
+  const closeDetails = useCallback(() => setOpenId(null), [])
+
+  const handleSnooze = useCallback(
+    (id, minutes = settings.snoozeMinutes) => {
+      dispatch({ type: 'snooze', payload: { id, minutes } })
+      announce(`Snoozed for ${minutes} minutes.`)
+    },
+    [announce, dispatch, settings.snoozeMinutes],
+  )
+
+  const handleDuplicate = useCallback(
+    (id) => {
+      const todo = todos.find((item) => item.id === id)
+      if (!todo) return
+
+      offerUndo(todos, `Duplicated “${todo.title}”.`)
+      dispatch({ type: 'duplicate', payload: { id } })
+      announce(`Duplicated “${todo.title}”.`)
+    },
+    [announce, dispatch, offerUndo, todos],
+  )
+
+  const handleAddStep = useCallback(
+    (id, text) => {
+      dispatch({ type: 'step-add', payload: { id, text } })
+      announce(`Step added to the checklist: ${text}.`)
+    },
+    [announce, dispatch],
+  )
+
+  const handleEditStep = useCallback(
+    (id, stepId, text) => dispatch({ type: 'step-edit', payload: { id, stepId, text } }),
+    [dispatch],
+  )
+
+  const handleToggleStep = useCallback(
+    (id, stepId) => dispatch({ type: 'step-toggle', payload: { id, stepId } }),
+    [dispatch],
+  )
+
+  const handleRemoveStep = useCallback(
+    (id, stepId) => {
+      dispatch({ type: 'step-remove', payload: { id, stepId } })
+      announce('Step removed.')
+    },
+    [announce, dispatch],
+  )
 
   /**
    * Fills the app with a realistic set of tasks so the whole thing — tabs,
@@ -271,6 +357,9 @@ export default function App() {
       setQuery('')
       setTab(todo.completed ? 'done' : matchesTab(todo, 'today', new Date()) ? 'today' : 'upcoming')
       setRevealId(todo.id)
+      // If the drawer is open, it follows the jump instead of pointing at a task
+      // the user has just navigated away from.
+      setOpenId((current) => (current ? todo.id : current))
     },
     [],
   )
@@ -283,6 +372,50 @@ export default function App() {
     row?.focus()
     setRevealId(null)
   }, [revealId, visibleTodos])
+
+  const handleExport = useCallback(() => {
+    const blob = new Blob([JSON.stringify(toBackup(todos), null, 2)], {
+      type: 'application/json',
+    })
+    const url = URL.createObjectURL(blob)
+
+    const link = document.createElement('a')
+    link.href = url
+    link.download = `pulse-tasks-${new Date().toISOString().slice(0, 10)}.json`
+    link.click()
+
+    URL.revokeObjectURL(url)
+    announce(`Exported ${todos.length} tasks.`)
+  }, [announce, todos])
+
+  /** Merges a backup in. Adding rather than replacing: an import that wiped
+   *  what you already had would be the most expensive undo in the app. */
+  const handleImport = useCallback(
+    async (file) => {
+      const { todos: incoming, error, skipped } = fromBackup(await file.text())
+      if (error) return error
+
+      const { todos: next, added } = mergeTodos(todos, incoming)
+      if (added === 0) return 'Those tasks are already here.'
+
+      offerUndo(todos, `Imported ${added} ${added === 1 ? 'task' : 'tasks'}.`)
+      dispatch({ type: 'replace', payload: { todos: next } })
+      announce(`Imported ${added} tasks.`)
+
+      return `Imported ${added} ${added === 1 ? 'task' : 'tasks'}.${
+        skipped ? ` ${skipped} unreadable entries were skipped.` : ''
+      }`
+    },
+    [announce, dispatch, offerUndo, todos],
+  )
+
+  const handleClearAll = useCallback(() => {
+    if (todos.length === 0) return
+
+    offerUndo(todos, `Deleted all ${todos.length} tasks.`)
+    dispatch({ type: 'replace', payload: { todos: [] } })
+    announce('Deleted every task.')
+  }, [announce, dispatch, offerUndo, todos])
 
   const handleUndo = useCallback(() => {
     if (!undo) return
@@ -322,7 +455,7 @@ export default function App() {
    */
   const handleTranscript = useCallback(
     (transcript) => {
-      const edit = parseEditCommand(transcript, todos, new Date())
+      const edit = parseEditCommand(transcript, todos, new Date(), settings.defaultDueHour)
 
       if (edit) {
         dispatch({ type: 'update', payload: { id: edit.todo.id, changes: edit.changes } })
@@ -334,7 +467,7 @@ export default function App() {
         return
       }
 
-      const parsed = parseTaskInput(transcript, new Date())
+      const parsed = parseTaskInput(transcript, new Date(), settings.defaultDueHour)
       if (!parsed.title) return
 
       const decided = parsed.tags.length > 0 || Boolean(selectedTag)
@@ -371,7 +504,7 @@ export default function App() {
         })
       }
     },
-    [ai, announce, defaultDueAt, dispatch, selectedTag, synthesis, todos],
+    [ai, announce, defaultDueAt, dispatch, selectedTag, settings.defaultDueHour, synthesis, todos],
   )
 
   const handleVoiceAdd = useCallback(async () => {
@@ -389,6 +522,31 @@ export default function App() {
 
     handleTranscript(transcript)
   }, [handleTranscript, listenAs, permissions, recognition])
+
+  /**
+   * Dictate straight into the open drawer's notes.
+   *
+   * The task is captured before the mic opens: listening takes seconds, and the
+   * note must land on the task you were looking at when you pressed the button.
+   */
+  const handleVoiceNote = useCallback(async () => {
+    if (recognition.listening) {
+      recognition.stop()
+      return
+    }
+
+    const target = openId
+    if (!target) return
+
+    pendingVoice.current = 'note'
+    if (!permissions.ensure()) return
+
+    const transcript = await listenAs('note', DICTATION_MS)
+    if (!transcript) return
+
+    dispatch({ type: 'append-note', payload: { id: target, note: transcript } })
+    announce('Note added.')
+  }, [announce, dispatch, listenAs, openId, permissions, recognition])
 
   const confirmPending = useCallback(
     (draft) => {
@@ -425,8 +583,9 @@ export default function App() {
 
     if (resume === 'composer') handleVoiceAdd()
     else if (resume === 'reply') listenForAnswer()
+    else if (resume === 'note') handleVoiceNote()
     else if (resume === 'confirm') confirmListenRef.current?.()
-  }, [handleVoiceAdd, listenForAnswer, permissions])
+  }, [handleVoiceAdd, handleVoiceNote, listenForAnswer, permissions])
 
   /** Applies a reminder answer, spoken or clicked. */
   const handleReminderAnswer = useCallback(
@@ -439,9 +598,8 @@ export default function App() {
         }
 
         case 'snooze': {
-          dispatch({ type: 'snooze', payload: { id: prompt.id, minutes: SNOOZE_MINUTES } })
-          announce(`Snoozed “${prompt.title}” for ${SNOOZE_MINUTES} minutes.`)
-          synthesis.speak(`Okay, I'll ask again in ${SNOOZE_MINUTES} minutes.`)
+          handleSnooze(prompt.id)
+          synthesis.speak(`Okay, I'll ask again in ${settings.snoozeMinutes} minutes.`)
           break
         }
 
@@ -464,7 +622,7 @@ export default function App() {
           break
       }
     },
-    [announce, dispatch, handleComplete, synthesis],
+    [announce, dispatch, handleComplete, handleSnooze, synthesis],
   )
 
   const markPrompted = useCallback(
@@ -560,7 +718,7 @@ export default function App() {
   const reminder = useReminders({
     todos,
     // One card at a time: a reminder would talk over the confirmation.
-    enabled: remindersOn && !pending,
+    enabled: settings.voiceReminders && !pending,
     speak: synthesis.speak,
     listen: listenForReply,
     notify: permissions.notify,
@@ -601,9 +759,18 @@ export default function App() {
 
   useShortcuts({
     onSwitcher: () => setSwitcherOpen((open) => !open),
-    onNew: () => composerRef.current?.focus(),
-    onSearch: () => searchRef.current?.focus(),
+    // The drawer is a modal: task shortcuts must not act on the list behind it.
+    onNew: () => {
+      if (openId) return
+      composerRef.current?.focus()
+    },
+    onSearch: () => {
+      if (openId) return
+      searchRef.current?.focus()
+    },
     onComplete: () => {
+      if (openId) return
+
       const row =
         document.activeElement?.closest?.('[data-todo-id]') ??
         document.querySelector('.task-list [data-todo-id]')
@@ -614,7 +781,9 @@ export default function App() {
       handleToggle(row.dataset.todoId)
     },
     onEscape: () => {
+      // The drawer is a modal, so it is the first thing Escape closes.
       if (switcherOpen) setSwitcherOpen(false)
+      else if (openId) closeDetails()
       else if (recognition.listening) recognition.stop()
       else if (pending) cancelPending()
       else if (reminder.prompt) reminder.dismiss()
@@ -630,6 +799,7 @@ export default function App() {
         total={stats.total}
         onSelectTag={setSelectedTag}
         onLoadDemo={handleLoadDemo}
+        onOpenSettings={() => setSettingsOpen(true)}
       />
 
       <div className="content">
@@ -639,10 +809,10 @@ export default function App() {
           dueCount={dueCount}
           onNewTask={() => composerRef.current?.focus()}
           onShowDue={handleShowDue}
-          remindersOn={remindersOn}
+          remindersOn={settings.voiceReminders}
           onToggleReminders={() => {
-            const next = !remindersOn
-            setRemindersOn(next)
+            const next = !settings.voiceReminders
+            updateSettings({ voiceReminders: next })
             if (next) {
               pendingVoice.current = null
               permissions.ensure()
@@ -661,6 +831,8 @@ export default function App() {
           voiceError={lastListenTarget === 'composer' ? recognition.error : ''}
           micSupported={recognition.supported}
           ai={ai}
+          defaultDueHour={settings.defaultDueHour}
+          keywordSuggestions={settings.keywordSuggestions}
         />
 
         <div className="workspace">
@@ -686,6 +858,7 @@ export default function App() {
               onRemove={handleRemove}
               onClearDone={handleClearDone}
               onLoadDemo={handleLoadDemo}
+              onOpen={openDetails}
             />
           </main>
 
@@ -735,10 +908,33 @@ export default function App() {
           prompt={reminder.prompt}
           heard={reminder.heard}
           listening={listenTarget === 'reply'}
+          snoozeMinutes={settings.snoozeMinutes}
           onYes={() => reminder.resolve({ intent: 'complete' })}
           onSnooze={() => reminder.resolve({ intent: 'snooze' })}
           onListen={listenForAnswer}
           onDismiss={reminder.dismiss}
+        />
+      ) : null}
+
+      {openTodo ? (
+        <TaskDrawer
+          todo={openTodo}
+          knownTags={knownTags}
+          onClose={closeDetails}
+          onToggle={handleToggle}
+          onUpdate={handleUpdate}
+          onComplete={handleComplete}
+          onSnooze={handleSnooze}
+          onDuplicate={handleDuplicate}
+          onRemove={handleRemove}
+          onSelectTag={(tag) => setSelectedTag(tagPath(tag))}
+          onAddStep={handleAddStep}
+          onEditStep={handleEditStep}
+          onToggleStep={handleToggleStep}
+          onRemoveStep={handleRemoveStep}
+          onVoiceNote={handleVoiceNote}
+          listening={listenTarget === 'note'}
+          micSupported={recognition.supported}
         />
       ) : null}
 
@@ -752,9 +948,26 @@ export default function App() {
           onPick={revealTodo}
           onCreate={(text) => {
             setSwitcherOpen(false)
-            handleAdd(parseTaskInput(text, new Date()))
+            handleAdd(parseTaskInput(text, new Date(), settings.defaultDueHour))
           }}
           onClose={() => setSwitcherOpen(false)}
+        />
+      ) : null}
+
+      {settingsOpen ? (
+        <SettingsDialog
+          settings={settings}
+          onChange={updateSettings}
+          ai={ai}
+          voices={synthesis.voices}
+          permissions={permissions}
+          taskCount={todos.length}
+          onSpeakTest={() => synthesis.speak('This is how reminders will sound.')}
+          onLoadDemo={handleLoadDemo}
+          onExport={handleExport}
+          onImport={handleImport}
+          onClearAll={handleClearAll}
+          onClose={() => setSettingsOpen(false)}
         />
       ) : null}
 
@@ -769,3 +982,18 @@ export default function App() {
     </div>
   )
 }
+
+/** Names the field an edit touched, for the screen-reader announcement. */
+function changeLabel(changes = {}) {
+  if (changes.title !== undefined) return 'Renamed'
+  if (changes.dueAt !== undefined) return changes.dueAt ? 'Due time set' : 'Due time cleared'
+  if (changes.priority !== undefined) {
+    return `Priority set to ${PRIORITY_LABELS[changes.priority] ?? changes.priority}`
+  }
+  if (changes.description !== undefined) return 'Notes saved'
+  if (changes.tags !== undefined) return 'Tags saved'
+  if (changes.steps !== undefined) return 'Checklist saved'
+
+  return ''
+}
+
